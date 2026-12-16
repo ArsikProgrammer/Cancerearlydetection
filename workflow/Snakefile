@@ -1,0 +1,180 @@
+# Конвейер: ENA FASTQ -> preflight -> trim -> HISAT2 -> Telescope/featureCounts -> анализ -> отчёт.
+# Запуск (WSL2 / Linux): snakemake -j8 --use-conda
+# Все параметры предрегистрации — config/preregistration.yaml.
+
+import pandas as pd
+
+configfile: "config/preregistration.yaml"
+
+SAMPLES = pd.read_csv("config/samples.tsv", sep="\t").set_index("sample_id")
+IDS = list(SAMPLES.index)
+
+rule all:
+    input:
+        "results/report.md"
+
+rule fetch_ref:
+    output:
+        genome="data/ref/genome.fa",
+        ercc="data/ref/ERCC92.fa",
+        gtf="data/ref/gencode.v27.annotation.gtf",
+        hml2="data/ref/hml2_loci.gtf",
+        fam="data/ref/te_family_annotation.gtf",
+    shell:
+        "bash workflow/scripts/fetch_ref.sh"
+
+rule download_fastq:
+    output:
+        r1="data/raw/{sample}_1.fastq.gz",
+        r2="data/raw/{sample}_2.fastq.gz"
+    params:
+        srr=lambda w: SAMPLES.loc[w.sample, "srr"]
+    shell:
+        "bash workflow/scripts/fetch_fastq.sh {params.srr} {output.r1} {output.r2}"
+
+rule preflight:
+    input:
+        samples="config/samples.tsv",
+        refs=expand("data/ref/{f}", f=["genome.fa", "ERCC92.fa",
+                                        "gencode.v27.annotation.gtf",
+                                        "hml2_loci.gtf", "te_family_annotation.gtf"]),
+        raw=expand("data/raw/{sample}_{mate}.fastq.gz",
+                   sample=IDS, mate=[1, 2]),
+    output:
+        touch("results/preflight.done")
+    shell:
+        "python -m src.preflight"
+
+rule trim:
+    input:
+        r1="data/raw/{sample}_1.fastq.gz",
+        r2="data/raw/{sample}_2.fastq.gz",
+        flag="results/preflight.done"
+    output:
+        r1=temp("data/processed/trimmed/{sample}_1.fq"),
+        r2=temp("data/processed/trimmed/{sample}_2.fq")
+    threads: 4
+    resources: mem_mb=1500
+    shell:
+        "cutadapt -j {threads} -a AGATCGGAAGAG -A AGATCGGAAGAG "
+        "-m 30 -q 20 -o {output.r1} -p {output.r2} {input.r1} {input.r2}"
+
+# Единый выравниватель конвейера — HISAT2 (память ~8-16 ГБ, проверен на ноутбуке).
+# Выходы индекса объявлены явно: удаление .ht2-файлов честно вызывает пересборку.
+HISAT2_INDEX = expand("data/ref/hisat2_index/herv.{i}.ht2", i=range(1, 9))
+
+rule hisat2_index:
+    input:
+        # ancient: повторная докачка одинаковых референсов не должна
+        # пересобирать индекс (сборка дорогая, содержимое генома фиксировано)
+        genome=ancient("data/ref/genome.fa"),
+        gtf=ancient("data/ref/gencode.v27.annotation.gtf"),
+    output:
+        HISAT2_INDEX
+    threads: 4
+    resources: mem_mb=8000
+    shell:
+        # индекс строится на локальном диске WSL (ext4): запись через /mnt/c (9P)
+        # медленная и нестабильная под долгой нагрузкой; готовое копируем в репо
+        "rm -rf /root/hisat2_build && mkdir -p /root/hisat2_build data/ref/hisat2_index && "
+        "hisat2_extract_exons.py {input.gtf} > data/ref/hisat2_index/exons.txt && "
+        "hisat2_extract_splice_sites.py {input.gtf} > data/ref/hisat2_index/splicesites.txt && "
+        # --bmax и малое число потоков снижают пик памяти (иначе OOM-killer WSL
+        # убивает сборку на фазе GCSA)
+        "hisat2-build -p {threads} --bmax 2097152 --exon data/ref/hisat2_index/exons.txt "
+        "--ss data/ref/hisat2_index/splicesites.txt {input.genome} "
+        "/root/hisat2_build/herv && "
+        "N_ERCC=$(hisat2-inspect -n /root/hisat2_build/herv | grep -c '^ERCC-' || true) "
+        "&& test \"$N_ERCC\" -eq 92 "
+        "|| ( echo 'ошибка: индекс собран без ERCC-контигов' >&2; exit 1 ) && "
+        "cp /root/hisat2_build/herv.*.ht2 data/ref/hisat2_index/ && "
+        "rm -rf /root/hisat2_build"
+
+rule hisat2_align:
+    input:
+        r1="data/processed/trimmed/{sample}_1.fq",
+        r2="data/processed/trimmed/{sample}_2.fq",
+        idx=HISAT2_INDEX
+    output:
+        bam=temp("data/processed/bam/{sample}.bam"),
+        depth="results/depth/{sample}.tsv"
+    threads: 8
+    resources: mem_mb=8000
+    shell:
+        "bash workflow/scripts/run_hisat2.sh {input.r1} {input.r2} {output.bam} "
+        "{threads} {output.depth}"
+
+rule telescope:
+    input:
+        bam="data/processed/bam/{sample}.bam",
+        anno="data/ref/hml2_loci.gtf"
+    output:
+        "results/counts/telescope/{sample}.tsv"
+    threads: 2
+    resources: mem_mb=4000
+    shell:
+        "bash workflow/scripts/run_telescope.sh {input.bam} {input.anno} {output}"
+
+# Подсчёт без учёта цепи (-s 0): для семейств TE и прокси-генов stranded-точность
+# не нужна, а unstranded устойчив к ошибке определения ориентации.
+# По образцам (а не все BAM разом), чтобы не держать на диске все BAM сразу.
+rule family_counts_sample:
+    input:
+        bam="data/processed/bam/{sample}.bam",
+        gtf="data/ref/te_family_annotation.gtf"
+    output:
+        "results/counts/family_counts/{sample}.tsv"
+    threads: 4
+    resources: mem_mb=2000
+    shell:
+        "featureCounts -T {threads} -p --countReadPairs -s 0 "
+        "-a {input.gtf} -o {output} {input.bam}"
+
+rule gene_counts_sample:
+    input:
+        bam="data/processed/bam/{sample}.bam",
+        gtf="data/ref/gencode.v27.annotation.gtf"
+    output:
+        "results/counts/gene_counts/{sample}.tsv"
+    threads: 4
+    resources: mem_mb=2000
+    shell:
+        "featureCounts -T {threads} -p --countReadPairs -s 0 "
+        "-a {input.gtf} -o {output} {input.bam}"
+
+rule family_counts:
+    input:
+        expand("results/counts/family_counts/{s}.tsv", s=IDS)
+    output:
+        "results/counts/family_counts.tsv"
+    shell:
+        "python workflow/scripts/merge_counts.py {output} {input}"
+
+rule gene_counts:
+    input:
+        expand("results/counts/gene_counts/{s}.tsv", s=IDS)
+    output:
+        "results/counts/gene_counts.tsv"
+    shell:
+        "python workflow/scripts/merge_counts.py {output} {input}"
+
+rule analyze:
+    input:
+        counts=expand("results/counts/telescope/{s}.tsv", s=IDS),
+        fam="results/counts/family_counts.tsv",
+        genes="results/counts/gene_counts.tsv",
+        depth=expand("results/depth/{s}.tsv", s=IDS),
+        samples="config/samples.tsv",
+        pre="config/preregistration.yaml"
+    output:
+        "results/metrics.json"
+    shell:
+        "python -m src.run_analysis"
+
+rule report:
+    input:
+        "results/metrics.json"
+    output:
+        "results/report.md"
+    shell:
+        "python -m src.run_report"

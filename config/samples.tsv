@@ -1,0 +1,5 @@
+sample_id	srr	cohort	center	stage	histology	sex	age	smoking
+SRR14506691	SRR14506691	lung_cancer	PKU		LUAD	F	56
+SRR14506710	SRR14506710	lung_cancer	PKU		LUAD	F	62
+SRR14506717	SRR14506717	lung_cancer	PKU		LUAD	M	64
+SRR14506864	SRR14506864	healthy	PKU			F	51

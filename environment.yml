@@ -1,0 +1,18 @@
+name: herv-luad
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.9   # telescope из bioconda требует <=3.9
+  - numpy <1.24   # telescope 1.0.x использует np.int (удалён в numpy>=1.24)
+  - pandas
+  - scipy
+  - pyyaml
+  - pytest
+  - snakemake-minimal >=7
+  - cutadapt >=4
+  - hisat2 >=2.2
+  - samtools >=1.17
+  - subread >=2.0   # featureCounts
+  - picard
+  - telescope >=0.2

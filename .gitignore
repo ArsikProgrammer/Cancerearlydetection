@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Окружение и IDE
+.venv/
+venv/
+.idea/
+.vscode/
+.commandcode/
+
+# Данные и результаты (большие, не в git)
+data/raw/
+data/ref/
+data/processed/
+results/
+
+# Системное
+.DS_Store
+Thumbs.db
+.snakemake/
+
+# Локальные отчёты (не для репозитория)
+DISK_REPORT.md

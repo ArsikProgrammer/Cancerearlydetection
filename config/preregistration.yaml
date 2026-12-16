@@ -1,0 +1,65 @@
+# Предрегистрация MVP HERV-K / ранний LUAD.
+# Файл фиксируется ДО запуска на реальных данных и не меняется после.
+
+seed: 20261107
+
+cohorts:
+  case: lung_cancer        # больные раком лёгкого (GSE174302), основной интерес — стадии I-II
+  control: healthy         # здоровые доноры
+  other_cancer: [colorectal, stomach, liver, esophageal]  # для проверки специфичности
+
+endpoints:
+  primary:
+    feature: HERV-K_HML2_family    # агрегат по семейству HML-2
+    comparison: case_vs_control
+    metric: auc
+    ci: bootstrap                  # стратифицированный bootstrap, 2000 реплик
+    cross_check: delong
+  secondary:
+    - {feature: HERV-K_HML2_family, comparison: early_stage_vs_control, metric: auc}
+    - {feature: HERV-K_HML2_family, comparison: case_vs_other_cancer, metric: auc}   # специфичность
+    - {feature: HERV-K_HML2_family, comparison: other_cancer_vs_control, metric: auc}
+    - {feature: loci_level, comparison: case_vs_control, metric: mannwhitney_fdr}    # BH-FDR
+    - {features: [HERV-W, HERV-H, Alu], comparison: case_vs_control, metric: auc}    # негативные контроли
+
+confounders:
+  cell_proxies:
+    neutrophil: [DEFA1, DEFA3, DEFA4, CEACAM8, FCGR3B, MPO]
+    platelet: [PF4, PPBP]
+    erythroid: [HBB, HBA1, HBA2, AHSP]
+    monocyte: [LYZ, CD14]
+    lymphocyte: [CD3D, CD8A, MS4A1, NCAM1]
+  inflammation_proxies: [IL6, TNF, STAT3, CRP, S100A8, S100A9]
+  batch_column: center            # колонка в samples.tsv: центр сбора
+  adjustment_model: logistic      # HERV-K + прокси + центр; значимость HERV-K: Wald p < 0.05
+
+normalization:
+  method: rpm                     # reads per million по выравненным ридам
+  spike_in: ERCC                  # масштабирование по спайк-инам (абсолютная шкала)
+  transform: log1p
+
+qc:
+  min_aligned_reads: 500000       # как в GSE174302 (после удаления дупликатов)
+  max_spike_in_fraction: 0.5
+  max_rrna_fraction: 0.5
+
+verdict:
+  green:
+    auc_min: 0.75
+    auc_ci_lower_min: 0.65
+    adjusted_pval_max: 0.05
+    significant_loci_min: 2       # локусов с FDR < significant_loci_fdr_max
+    significant_loci_fdr_max: 0.05
+  yellow:
+    auc_min: 0.65
+  red:
+    auc_max: 0.65
+    significant_loci_fdr_max: 0.1
+  specificity_modifier:
+    pan_cancer_auc_max: 0.5       # AUC(LC vs другие раки) <= max + eps => маркер пан-раковый
+    pan_cancer_auc_eps: 0.05
+
+report:
+  bootstrap_replicates: 2000
+  fdr_method: benjamini-hochberg
+  language: ru
